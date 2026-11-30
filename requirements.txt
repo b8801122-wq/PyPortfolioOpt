@@ -1,4 +1,4 @@
-mcp[cli]>=1.6.0
+mcp[cli]>=1.6.0,<2.0.0
 uvicorn>=0.30.0
 starlette>=0.38.0
 pyportfolioopt>=1.5.6
