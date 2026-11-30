@@ -6,16 +6,29 @@ import yfinance as yf
 from pypfopt import EfficientFrontier, HRPOpt, expected_returns, risk_models
 from pypfopt.discrete_allocation import DiscreteAllocation
 from mcp.server.fastmcp import FastMCP
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 import uvicorn
 
-# Initialize FastMCP in stateless HTTP mode for horizontal scalability on Render
-mcp = FastMCP(
-    "PyPortfolioOpt",
-    stateless_http=True,
-    json_response=True,
-)
+# Disable strict localhost-only DNS rebinding protection so Render's *.onrender.com Host header is accepted
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    mcp = FastMCP(
+        "PyPortfolioOpt",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+except ImportError:
+    mcp = FastMCP(
+        "PyPortfolioOpt",
+        stateless_http=True,
+        json_response=True,
+    )
 
 
 def _fetch_prices(tickers: list[str], period: str = "3y") -> pd.DataFrame:
@@ -40,13 +53,11 @@ def _fetch_prices(tickers: list[str], period: str = "3y") -> pd.DataFrame:
         prices = raw[["Close"]].copy()
         prices.columns = clean_tickers
 
-    # Drop tickers that are completely empty
     prices = prices.dropna(axis=1, how="all")
     missing_tickers = set(clean_tickers) - set(prices.columns)
     if missing_tickers:
         raise ValueError(f"Failed to fetch price data for tickers: {sorted(missing_tickers)}")
 
-    # Forward fill minor holiday mismatches (e.g., cross-market holidays) then drop remaining NaNs
     prices = prices.ffill().dropna()
     if len(prices) < 30:
         raise ValueError(f"Insufficient overlapping trading days ({len(prices)} days). Try a longer period.")
@@ -106,7 +117,6 @@ def optimize_portfolio(
     prices = _fetch_prices(tickers, period=period)
     mu, S = _compute_mu_and_cov(prices, expected_returns_method, risk_model_method)
 
-    # Try lightweight open-source solvers first to keep memory low on Render
     last_err = None
     for solver in ("CLARABEL", "OSQP", "SCS"):
         try:
@@ -210,7 +220,7 @@ def calculate_discrete_allocation(
         weights: Dictionary mapping ticker symbol to target weight (e.g., {"SCHG": 0.55, "BRK-B": 0.35, "IAUM": 0.10}).
         total_portfolio_value: Total capital to allocate (including value of existing holdings if rebalancing).
         latest_prices: Optional dict of latest prices. If omitted, fetches latest closing prices via yfinance.
-        lot_size: Minimum trading unit (1 for US stocks or Taiwan fractional shares 零股; 1000 for Taiwan board lots 整張).
+        lot_size: Minimum trading unit (1 for US stocks or Taiwan fractional shares; 1000 for Taiwan board lots).
         current_holdings: Optional dict of currently held shares (e.g., {"SCHG": 120, "BRK-B": 15}).
     """
     clean_weights = {k.strip().upper(): float(v) for k, v in weights.items() if float(v) > 0}
@@ -226,7 +236,6 @@ def calculate_discrete_allocation(
         else:
             price_map = {tickers[0]: float(raw["Close"].ffill().iloc[-1])}
 
-    # Scale unit prices by lot_size (e.g. 1000 shares per lot in Taiwan)
     unit_prices = pd.Series({t: price_map[t] * lot_size for t in tickers})
 
     da = DiscreteAllocation(clean_weights, unit_prices, total_portfolio_value=total_portfolio_value)
@@ -289,7 +298,6 @@ def analyze_portfolio_metrics(
     if not np.isclose(weight_sum, 1.0, atol=0.02):
         raise ValueError(f"Weights must sum to 1.0 (got {weight_sum:.4f}).")
 
-    # Normalize minor rounding differences
     norm_weights = {k: v / weight_sum for k, v in clean_weights.items()}
     tickers = list(norm_weights.keys())
 
@@ -363,8 +371,16 @@ class BearerAuthMiddleware:
         await self.app(scope, receive, send)
 
 
-app = BearerAuthMiddleware(
+base_app = CORSMiddleware(
     mcp.streamable_http_app(),
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["Mcp-Session-Id"],
+)
+
+app = BearerAuthMiddleware(
+    base_app,
     token=os.environ.get("MCP_AUTH_TOKEN"),
 )
 
